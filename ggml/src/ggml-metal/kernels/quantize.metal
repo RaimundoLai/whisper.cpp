@@ -2,132 +2,6 @@
 #include "dequantize.h"
 #include "quantize.h"
 
-// Match ggml-quants.c's nearest_int helper, which rounds to nearest with
-// ties to even by adding 1.5 * 2^23 and extracting the mantissa bits.
-static inline int quantize_nearest_int_q8_K(float x) {
-    const float rounded = x + 12582912.0f;
-    const int bits = as_type<int>(rounded);
-    return (bits & 0x007fffff) - 0x00400000;
-}
-
-// Quantize one 256-element F32 block into the temporary Q8_K format used by
-// the PREC_F32 Q4_K mat-vec path. The dispatch uses one 32-thread group per
-// block; lane 0 performs the reference scalar algorithm to preserve its
-// signed-amax selection and rounding behavior.
-[[host_name("kernel_quantize_q8_K_f32")]]
-kernel void kernel_quantize_q8_K_f32(
-        constant ggml_metal_kargs_quantize_q8_K & args,
-        device const char * src,
-        device       char * dst,
-        uint3   tgpig [[threadgroup_position_in_grid]],
-        ushort  tiitg [[thread_index_in_threadgroup]]) {
-#pragma METAL fp math_mode(safe)
-    if (tiitg != 0) {
-        return;
-    }
-
-    constexpr int QK = 256;
-    const uint block_idx = tgpig.x;
-    const uint row       = tgpig.y;
-    const uint batch     = tgpig.z;
-    const uint i2        = batch % args.ne02;
-    const uint i3        = batch / args.ne02;
-
-    const uint64_t src_off = (uint64_t)i3 * args.nb03 +
-                             (uint64_t)i2 * args.nb02 +
-                             (uint64_t)row * args.nb01 +
-                             (uint64_t)block_idx * QK * sizeof(float);
-    device const float * x = (device const float *)(src + src_off);
-
-    float max_value = 0.0f;
-    float amax = 0.0f;
-    for (int j = 0; j < QK; ++j) {
-        const float value = x[j];
-        const float abs_value = fabs(value);
-        if (abs_value > amax) {
-            amax = abs_value;
-            max_value = value;
-        }
-    }
-
-    const uint64_t out_block =
-        (((uint64_t)batch * args.ne01 + row) * args.num_blocks_per_row + block_idx);
-    device block_q8_K * out = (device block_q8_K *)(dst + out_block * sizeof(block_q8_K));
-
-    if (amax == 0.0f) {
-        out->d = 0.0f;
-        for (int j = 0; j < QK; ++j) {
-            out->qs[j] = 0;
-        }
-        // The CPU reference leaves bsums untouched for zero blocks. Store
-        // their mathematically correct values so this temporary block is
-        // deterministic and safe for downstream dot products.
-        for (int j = 0; j < QK / 16; ++j) {
-            out->bsums[j] = 0;
-        }
-        return;
-    }
-
-    const float iscale = -127.0f / max_value;
-    for (int j = 0; j < QK; ++j) {
-        const int q = min(127, quantize_nearest_int_q8_K(iscale * x[j]));
-        out->qs[j] = (int8_t)q;
-    }
-    for (int j = 0; j < QK / 16; ++j) {
-        int sum = 0;
-        for (int k = 0; k < 16; ++k) {
-            sum += (int)out->qs[j * 16 + k];
-        }
-        out->bsums[j] = (int16_t)sum;
-    }
-    out->d = 1.0f / iscale;
-}
-
-// Quantize one 32-element F32 block into Q8_0 for the PREC_F32 mat-vec path.
-// Apple ARM's CPU quantizer uses round-to-nearest-even (vcvtnq_s32_f32), so
-// use rint here while computing quantized values from the unrounded F32 d.
-[[host_name("kernel_quantize_q8_0_f32")]]
-kernel void kernel_quantize_q8_0_f32(
-        constant ggml_metal_kargs_quantize_q8_0 & args,
-        device const char * src,
-        device       char * dst,
-        uint3   tgpig [[threadgroup_position_in_grid]],
-        ushort  tiitg [[thread_index_in_threadgroup]]) {
-#pragma METAL fp math_mode(safe)
-    if (tiitg != 0) {
-        return;
-    }
-
-    constexpr int QK = 32;
-    const uint block_idx = tgpig.x;
-    const uint row       = tgpig.y;
-    const uint batch     = tgpig.z;
-    const uint i2        = batch % args.ne02;
-    const uint i3        = batch / args.ne02;
-
-    const uint64_t src_off = (uint64_t)i3 * args.nb03 +
-                             (uint64_t)i2 * args.nb02 +
-                             (uint64_t)row * args.nb01 +
-                             (uint64_t)block_idx * QK * sizeof(float);
-    device const float * x = (device const float *)(src + src_off);
-
-    float amax = 0.0f;
-    for (int j = 0; j < QK; ++j) {
-        amax = MAX(amax, fabs(x[j]));
-    }
-
-    const float d = amax / 127.0f;
-    const float id = d != 0.0f ? 1.0f / d : 0.0f;
-
-    const uint64_t out_block =
-        (((uint64_t)batch * args.ne01 + row) * args.num_blocks_per_row + block_idx);
-    device block_q8_0 * out = (device block_q8_0 *)(dst + out_block * sizeof(block_q8_0));
-    out->d = (half)d;
-    for (int j = 0; j < QK; ++j) {
-        out->qs[j] = (int8_t)rint(x[j] * id);
-    }
-}
-
 template<typename T0, typename T1>
 kernel void kernel_cpy_t_t(
         constant ggml_metal_kargs_cpy & args,
@@ -152,11 +26,11 @@ kernel void kernel_cpy_t_t(
     const int32_t i1 = (n - i3*args.ne2*args.ne1*args.ne0 - i2*args.ne1*args.ne0)/args.ne0;
     const int32_t i0 = (n - i3*args.ne2*args.ne1*args.ne0 - i2*args.ne1*args.ne0 - i1*args.ne0);
 
-    device T1 * dst_data = (device T1 *) (dst + i3*args.nb3 + i2*args.nb2 + i1*args.nb1 + i0*args.nb0);
+    device char * dst_data = dst + i3*args.nb3 + i2*args.nb2 + i1*args.nb1 + i0*args.nb0;
 
     for (int32_t i00 = iw0*ntg[0] + tpitg.x; i00 < args.ne00;) {
         device const T0 * src = (device T0 *)(src0 + i03*args.nb03 + i02*args.nb02 + i01*args.nb01 + i00*args.nb00);
-        dst_data[i00] = (T1) src[0];
+        *(device T1 *)(dst_data + i00*args.nb0) = (T1) src[0];
         break;
     }
 }
@@ -297,7 +171,8 @@ kernel void kernel_concat(
 
     const int i3 = tgpig.z;
     const int i2 = tgpig.y;
-    const int i1 = ntg.y == 1 ? tgpig.x : tgpig.x*ntg.y + tpitg.y;
+    const int i1 = ntg.y == 1 ? tgpig.x/args.nc0 : tgpig.x*ntg.y + tpitg.y;
+    const int ic = ntg.y == 1 ? tgpig.x%args.nc0 : 0;
 
     if (i1 >= args.ne1) {
         return;
@@ -306,7 +181,11 @@ kernel void kernel_concat(
     int o[4] = {0, 0, 0, 0};
     o[args.dim] = args.dim == 0 ? args.ne00 : (args.dim == 1 ? args.ne01 : (args.dim == 2 ? args.ne02 : args.ne03));
 
-    for (int i0 = tpitg.x; i0 < args.ne0; i0 += ntg.x) {
+    // chunk ic of nc0 along the row
+    const int n0  = (args.ne0 + args.nc0 - 1)/args.nc0;
+    const int i0e = min(args.ne0, (ic + 1)*n0);
+
+    for (int i0 = ic*n0 + tpitg.x; i0 < i0e; i0 += ntg.x) {
         device const T * x;
 
         if (i0 < args.ne00 && i1 < args.ne01 && i2 < args.ne02 && i3 < args.ne03) {
@@ -346,7 +225,8 @@ kernel void kernel_concat_q(
     // note: for quantized types, the args are in units of blocks (nb0 == type_size)
     const int i3 = tgpig.z;
     const int i2 = tgpig.y;
-    const int i1 = ntg.y == 1 ? tgpig.x : tgpig.x*ntg.y + tpitg.y;
+    const int i1 = ntg.y == 1 ? tgpig.x/args.nc0 : tgpig.x*ntg.y + tpitg.y;
+    const int ic = ntg.y == 1 ? tgpig.x%args.nc0 : 0;
 
     if (i1 >= args.ne1) {
         return;
@@ -355,7 +235,11 @@ kernel void kernel_concat_q(
     int o[4] = {0, 0, 0, 0};
     o[args.dim] = args.dim == 0 ? args.ne00 : (args.dim == 1 ? args.ne01 : (args.dim == 2 ? args.ne02 : args.ne03));
 
-    for (int i0 = tpitg.x; i0 < args.ne0; i0 += ntg.x) {
+    // chunk ic of nc0 along the row
+    const int n0  = (args.ne0 + args.nc0 - 1)/args.nc0;
+    const int i0e = min(args.ne0, (ic + 1)*n0);
+
+    for (int i0 = ic*n0 + tpitg.x; i0 < i0e; i0 += ntg.x) {
         device const block_q * x;
 
         if (i0 < args.ne00 && i1 < args.ne01 && i2 < args.ne02 && i3 < args.ne03) {
@@ -604,3 +488,149 @@ typedef decltype(kernel_set_rows_q<float, int64_t, QK_K, block_tq2_0, quantize_t
 template [[host_name("kernel_set_rows_f32_i64_tq2_0")]]  kernel set_rows_qK_t kernel_set_rows_q<float, int64_t, QK_K, block_tq2_0, quantize_tq2_0>;
 template [[host_name("kernel_set_rows_f32_i32_tq2_0")]]  kernel set_rows_qK_t kernel_set_rows_q<float, int32_t, QK_K, block_tq2_0, quantize_tq2_0>;
 
+// F32 -> Q8_0 input quantize, mirrors quantize_row_q8_0 (ARM NEON path):
+// 32-elem block, F16 scale, round-to-nearest-even int8 quants. Pre-step
+// for kernel_mul_mv_q8_0_q8_0.
+//
+// One block (32 elements) per simdgroup; one element per thread.
+// dispatch grid: (num_blocks_per_row, ne01_input_rows, ne02 * ne03_batches).
+// dispatch threads: 32 per group.
+[[host_name("kernel_quantize_q8_0_f32")]]
+kernel void kernel_quantize_q8_0_f32(
+        constant ggml_metal_kargs_quantize_q8_0 & args,
+        device const char * src,
+        device       char * dst,
+        uint3   tgpig [[threadgroup_position_in_grid]],
+        ushort  tiisg [[thread_index_in_simdgroup]]) {
+    constexpr int QK = 32;
+
+    const uint block_idx = tgpig.x;
+    const uint col       = tgpig.y;
+    const uint batch     = tgpig.z;
+
+    const uint64_t src_off = batch * args.nb03 + col * args.nb01
+                           + (uint64_t)block_idx * QK * sizeof(float);
+    device const float * x = (device const float *)(src + src_off);
+
+    const float my_x = x[tiisg];
+    float       my_a = fabs(my_x);
+
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        const float oa = simd_shuffle_xor(my_a, offset);
+        if (oa > my_a) my_a = oa;
+    }
+    const float amax = simd_broadcast(my_a, 0);
+
+    // Use ORIGINAL F32 d for id, not F16-rounded -- matches CPU.
+    const float d  = amax / 127.0f;
+    const float id = (d != 0.0f) ? (1.0f / d) : 0.0f;
+
+    const uint64_t out_blocks_per_col = (uint64_t)args.num_blocks_per_row;
+    const uint64_t out_off =
+        (((uint64_t)batch * args.ne01 + col) * out_blocks_per_col + block_idx)
+        * sizeof(block_q8_0);
+    device block_q8_0 * out = (device block_q8_0 *)(dst + out_off);
+
+    if (tiisg == 0) {
+        out->d = (half)d;
+    }
+
+    // rint() rounds to nearest integer under default IEEE round-to-nearest-even,
+    // matching ARM NEON vcvtnq_s32_f32.
+    out->qs[tiisg] = (int8_t)rint(my_x * id);
+}
+
+
+// CrispASR patch (#83): Q8_K input quantize kernel.
+//
+// Mirrors quantize_row_q8_K_ref in ggml-quants.c exactly. Each threadgroup
+// processes 1 Q8_K block (256 F32 elements) of one input column. 32 threads
+// per group, each handles 8 elements. simd_shuffle_xor reduces to find amax
+// (and the corresponding signed max). Bsums computed via pair-wise simd
+// shuffle (each pair of threads covers one 16-element bsum group).
+//
+// Used as a pre-step for kernel_mul_mv_q4_K_q8_K so GPU mat-vec mul matches
+// CPU's reference (which uses Q8_K-quantised input) bit-for-bit.
+//
+// dispatch grid: (num_blocks_per_row, ne01_input_rows, ne02 * ne03_batches).
+// dispatch threads: 32 per group.
+//
+// dst layout: stride = num_blocks_per_row * sizeof(block_q8_K) per
+// (col, batch) tuple, contiguous along block_idx.
+[[host_name("kernel_quantize_q8_K_f32")]]
+kernel void kernel_quantize_q8_K_f32(
+        constant ggml_metal_kargs_quantize_q8_K & args,
+        device const char * src,
+        device       char * dst,
+        uint3   tgpig [[threadgroup_position_in_grid]],
+        ushort  tiisg [[thread_index_in_simdgroup]]) {
+    constexpr int QK = 256;
+    constexpr int TPG = 32;
+    constexpr int EPT = QK / TPG;  // 8 elements per thread
+
+    const uint block_idx = tgpig.x;
+    const uint col       = tgpig.y;
+    const uint batch     = tgpig.z;
+
+    // Source pointer: F32 input at column `col`, batch, block `block_idx`.
+    const uint64_t src_off = batch * args.nb03 + col * args.nb01 + (uint64_t)block_idx * QK * sizeof(float);
+    device const float * x = (device const float *)(src + src_off);
+
+    // Each thread reads 8 contiguous elements
+    float my_x[EPT];
+    float my_amax = 0.0f;
+    float my_max  = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < EPT; ++i) {
+        my_x[i] = x[tiisg * EPT + i];
+        float a = fabs(my_x[i]);
+        if (a > my_amax) {
+            my_amax = a;
+            my_max  = my_x[i];
+        }
+    }
+
+    // simd-reduce: find global amax + corresponding signed max.
+    // Tree reduction via shuffle_xor.
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        float oa = simd_shuffle_xor(my_amax, offset);
+        float om = simd_shuffle_xor(my_max,  offset);
+        if (oa > my_amax) {
+            my_amax = oa;
+            my_max  = om;
+        }
+    }
+    const float amax = simd_broadcast(my_amax, 0);
+    const float max_v = simd_broadcast(my_max,  0);
+
+    // Mirror CPU's quantize_row_q8_K_ref: iscale = -127.f / max (note sign).
+    const float iscale = (amax > 0.0f) ? (-127.0f / max_v) : 0.0f;
+    const float d      = (amax > 0.0f) ? (1.0f / iscale)   : 0.0f;
+
+    // Output block pointer.
+    const uint64_t out_blocks_per_col = (uint64_t)args.num_blocks_per_row;
+    const uint64_t out_off =
+        (((uint64_t)batch * args.ne01 + col) * out_blocks_per_col + block_idx) * sizeof(block_q8_K);
+    device block_q8_K * out = (device block_q8_K *)(dst + out_off);
+
+    if (tiisg == 0) {
+        out->d = d;
+    }
+
+    // Quantize 8 elements per thread, accumulate partial sum.
+    int total_sum = 0;
+    #pragma unroll
+    for (int i = 0; i < EPT; ++i) {
+        int v = int(round(iscale * my_x[i]));
+        v = min(v, 127);
+        out->qs[tiisg * EPT + i] = (int8_t)v;
+        total_sum += v;
+    }
+
+    // bsums: 16 sums per block, each covers 16 elements. With 8 elements
+    // per thread, two adjacent threads cover one bsum group.
+    int partner_sum = simd_shuffle_xor(total_sum, 1);
+    if ((tiisg & 1) == 0) {
+        out->bsums[tiisg / 2] = (int16_t)(total_sum + partner_sum);
+    }
+}

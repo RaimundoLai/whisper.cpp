@@ -1521,6 +1521,24 @@ private:
     crispasr_addon_result m_result;
 };
 
+// Cohere Transcribe 2 (and 2 Nano) use a different architecture from the
+// original Cohere Transcribe. Callers keep passing backend "cohere" for the
+// whole family; pick the v2 runtime when the GGUF says so.
+static std::string ResolveCohereBackend(const std::string& backend_name, const std::string& model_path) {
+    if (backend_name == "cohere-v2" || backend_name == "cohere2" || backend_name == "cohere-transcribe-2") {
+        return "cohere_v2";
+    }
+    if (backend_name != "cohere") {
+        return backend_name;
+    }
+    char detected[64] = {0};
+    if (crispasr_detect_backend_from_gguf(model_path.c_str(), detected, (int)sizeof(detected)) > 0 &&
+        std::string(detected) == "cohere_v2") {
+        return "cohere_v2";
+    }
+    return backend_name;
+}
+
 Napi::Value crispasrASR(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
     if (info.Length() < 2 || !info[0].IsObject() || !info[1].IsFunction()) {
@@ -1543,6 +1561,7 @@ Napi::Value crispasrASR(const Napi::CallbackInfo& info) {
         } else if (backend_name == "moss" || backend_name == "moss-transcribe" || backend_name == "moss_transcribe") {
             backend_name = "moss-diarize";
         }
+        backend_name = ResolveCohereBackend(backend_name, model_path);
     }
 
     bool is_separate = false;
@@ -1892,6 +1911,7 @@ public:
             } else if (m_backend_name == "moss" || m_backend_name == "moss-transcribe" || m_backend_name == "moss_transcribe") {
                 m_backend_name = "moss-diarize";
             }
+            m_backend_name = ResolveCohereBackend(m_backend_name, m_model_path);
         }
         if (options.Has("language")) m_language = options.Get("language").As<Napi::String>();
         if (options.Has("n_threads")) m_n_threads = options.Get("n_threads").As<Napi::Number>().Int32Value();
