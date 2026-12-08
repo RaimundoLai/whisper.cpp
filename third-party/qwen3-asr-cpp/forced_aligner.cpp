@@ -1089,7 +1089,7 @@ struct ggml_cgraph * ForcedAligner::build_decoder_graph(
         struct ggml_tensor * Vfa = ggml_cast(ctx0, ggml_permute(ctx0, Vcur, 0, 2, 1, 3), GGML_TYPE_F16);
         
         cur = ggml_flash_attn_ext(ctx0, Qfa, Kfa, Vfa, causal_mask, KQscale, 0.0f, 0.0f);
-        ggml_flash_attn_ext_set_prec(cur, GGML_PREC_F32);
+        ggml_prec_set_acc(cur, GGML_PREC_F32);
         cur = ggml_reshape_2d(ctx0, cur, n_head * head_dim, n_tokens);
         
         cur = ggml_mul_mat(ctx0, layer.attn_output, cur);

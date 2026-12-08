@@ -141,6 +141,10 @@ file(GLOB CRISPASR_SOURCES
 file(GLOB CRISPASR_CORE_SOURCES
     "${CRISPASR_DIR}/src/core/*.cpp"
 )
+# Zonos3 TTS lives in its own subdirectory since CrispASR 0.8.5x.
+file(GLOB CRISPASR_ZONOS3_SOURCES
+    "${CRISPASR_DIR}/src/zonos3/*.cpp"
+)
 set(CRISPASR_RNNOISE_SOURCES
     "${CRISPASR_DIR}/src/rnnoise/denoise.c"
     "${CRISPASR_DIR}/src/rnnoise/rnn.c"
@@ -165,6 +169,11 @@ file(GLOB_RECURSE WEBRTC_VAD_SOURCES
     "${CRISPASR_DIR}/third_party/webrtc/*.cpp"
 )
 list(APPEND CRISPASR_SOURCES ${CRISPASR_CORE_SOURCES})
+list(APPEND CRISPASR_SOURCES ${CRISPASR_ZONOS3_SOURCES})
+# Its vendored json.hpp / pocketfft headers stay private to these sources so
+# they cannot shadow headers used by the rest of the whisper target.
+set_source_files_properties(${CRISPASR_ZONOS3_SOURCES} "${CRISPASR_DIR}/src/zonos3_tts.cpp"
+    PROPERTIES INCLUDE_DIRECTORIES "${CRISPASR_DIR}/src/zonos3;${CRISPASR_DIR}/src/zonos3/vendor")
 if (NOT MSVC)
     list(APPEND CRISPASR_SOURCES ${CRISPASR_RNNOISE_SOURCES})
 else()
