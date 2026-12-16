@@ -1130,15 +1130,17 @@ ggml_metal_rsets_t ggml_metal_rsets_init(ggml_metal_device_t dev) {
                       // new buffer (ggml_metal_device_rsets_add) never waits behind it.
                       [res->request_lock lock];
 
-                      [res->lock lock];
-                      NSArray * sets = [res->data copy];
-                      [res->lock unlock];
+                      @autoreleasepool {
+                          [res->lock lock];
+                          NSArray * sets = [res->data copy];
+                          [res->lock unlock];
 
-                      for (NSUInteger i = 0; i < sets.count; ++i) {
-                          [sets[i] requestResidency];
+                          for (NSUInteger i = 0; i < sets.count; ++i) {
+                              [sets[i] requestResidency];
+                          }
+
+                          [sets release];
                       }
-
-                      [sets release];
 
                       atomic_fetch_sub_explicit(&res->d_loop, 1, memory_order_relaxed);
 
