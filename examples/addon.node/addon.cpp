@@ -1867,7 +1867,8 @@ Napi::Value freeModelCache(const Napi::CallbackInfo& info) {
         std::string typeStr = info[0].As<Napi::String>();
         ModelType type;
         if (stringToModelType(typeStr, type)) {
-            cache.release(type);
+            // JS thread: never block it on GPU teardown
+            cache.release(type, true);
         } else {
             cache.releaseAll();
         }

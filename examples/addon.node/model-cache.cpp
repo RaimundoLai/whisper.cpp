@@ -23,7 +23,12 @@ ModelCache::~ModelCache() {
 }
 
 std::recursive_mutex& ModelCache::mutex(ModelType t) {
-    return mutexes_[static_cast<int>(t)];
+    const int idx = static_cast<int>(t);
+    {
+        std::unique_lock<std::mutex> lock(pending_mutex_);
+        pending_cv_.wait(lock, [this, idx] { return pending_frees_[idx] == 0; });
+    }
+    return mutexes_[idx];
 }
 
 void* ModelCache::acquire(ModelType t, const std::string& path, bool gpu, const std::string& secondary) {
@@ -131,15 +136,26 @@ void ModelCache::freeSlotNoLock(ModelType t, bool async) {
     };
 
     if (async) {
-        std::thread(do_free).detach();
+        {
+            std::lock_guard<std::mutex> pending_lock(pending_mutex_);
+            pending_frees_[idx]++;
+        }
+        std::thread([this, idx, do_free]() {
+            do_free();
+            {
+                std::lock_guard<std::mutex> pending_lock(pending_mutex_);
+                pending_frees_[idx]--;
+            }
+            pending_cv_.notify_all();
+        }).detach();
     } else {
         do_free();
     }
 }
 
-void ModelCache::release(ModelType t) {
+void ModelCache::release(ModelType t, bool async) {
     std::lock_guard<std::mutex> lock(global_mutex_);
-    freeSlotNoLock(t, false);
+    freeSlotNoLock(t, async);
 }
 
 void ModelCache::releaseAll() {
@@ -160,7 +176,8 @@ void ModelCache::checkAutoRelease() {
             if (elapsed >= slot.auto_release_ms) {
                 fprintf(stderr, "[ModelCache] Auto-releasing idle model %s after %lld ms\n",
                         modelTypeToString(static_cast<ModelType>(i)), (long long)elapsed);
-                freeSlotNoLock(static_cast<ModelType>(i));
+                // called from the JS thread: free on a detached thread
+                freeSlotNoLock(static_cast<ModelType>(i), true);
             }
         }
     }

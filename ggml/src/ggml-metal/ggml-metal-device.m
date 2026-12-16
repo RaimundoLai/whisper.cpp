@@ -1041,7 +1041,12 @@ static void crispasr_metal_device_mark_archive_dirty(ggml_metal_device_t dev) {
 //
 
 struct ggml_metal_rsets {
+    // guards `data` only; never held across a residency request
     NSLock * lock;
+
+    // held by the heartbeat while it requests residency; residency set methods are not
+    // thread-safe, so a removed set waits on it before its owner ends its residency
+    NSLock * request_lock;
 
     NSMutableArray * data;
 
@@ -1087,6 +1092,7 @@ ggml_metal_rsets_t ggml_metal_rsets_init(ggml_metal_device_t dev) {
     ggml_metal_rsets_t res = calloc(1, sizeof(struct ggml_metal_rsets));
 
     res->lock = [[NSLock alloc] init];
+    res->request_lock = [[NSLock alloc] init];
     res->data = [[NSMutableArray alloc] init];
 
     // by default keep the memory wired for 3 minutes
@@ -1119,15 +1125,26 @@ ggml_metal_rsets_t ggml_metal_rsets_init(ggml_metal_device_t dev) {
         if (@available(macOS 15.0, iOS 18.0, tvOS 18.0, visionOS 2.0, *)) {
               while (!atomic_load_explicit(&res->d_stop, memory_order_relaxed)) {
                   if (atomic_load_explicit(&res->d_loop, memory_order_relaxed) > 0) {
-                      [res->lock lock];
+                      // requestResidency can block in the kernel for a long time under memory
+                      // pressure (minutes were observed). Request outside `lock`, so mapping a
+                      // new buffer (ggml_metal_device_rsets_add) never waits behind it.
+                      [res->request_lock lock];
 
-                      for (int i = 0; i < (int) res->data.count; ++i) {
-                          [res->data[i] requestResidency];
+                      @autoreleasepool {
+                          [res->lock lock];
+                          NSArray * sets = [res->data copy];
+                          [res->lock unlock];
+
+                          for (NSUInteger i = 0; i < sets.count; ++i) {
+                              [sets[i] requestResidency];
+                          }
+
+                          [sets release];
                       }
 
                       atomic_fetch_sub_explicit(&res->d_loop, 1, memory_order_relaxed);
 
-                      [res->lock unlock];
+                      [res->request_lock unlock];
                   }
 
                   usleep(res->time_per_loop_ms * 1000);
@@ -1167,6 +1184,7 @@ void ggml_metal_rsets_free(ggml_metal_rsets_t rsets) {
     dispatch_release(rsets->d_group);
 
     [rsets->data release];
+    [rsets->request_lock release];
     [rsets->lock release];
 
     free(rsets);
@@ -1563,6 +1581,11 @@ void ggml_metal_device_rsets_rm(ggml_metal_device_t dev, ggml_metal_rset_t rset)
     [dev->rsets->data removeObject:rset];
 
     [dev->rsets->lock unlock];
+
+    // the heartbeat may still be requesting residency for a copy of the list that holds
+    // this set; wait for that pass to end before the caller ends the set's residency
+    [dev->rsets->request_lock lock];
+    [dev->rsets->request_lock unlock];
 }
 
 void ggml_metal_device_rsets_keep_alive(ggml_metal_device_t dev) {

@@ -2,6 +2,7 @@
 #pragma once
 
 #include <mutex>
+#include <condition_variable>
 #include <thread>
 #include <string>
 #include <chrono>
@@ -65,6 +66,10 @@ class ModelCache {
 public:
     static ModelCache& instance();
 
+    // Per-type mutex a worker holds while it uses a model. Waits first until no
+    // asynchronous free of that type is pending, so a new job never loads its
+    // model while the previous one is still being released. Workers only: it
+    // can block for as long as a free takes.
     std::recursive_mutex& mutex(ModelType t);
 
     // Lock global mutex, return ctx if matches. If mismatch, frees old instance and returns nullptr.
@@ -77,8 +82,10 @@ public:
     // Mark as no longer in use
     void markIdle(ModelType t);
 
-    // Safely free single slot (checking for nullptr and handling exceptions safely)
-    void release(ModelType t);
+    // Safely free single slot (checking for nullptr and handling exceptions safely).
+    // async frees on a detached thread, for callers on the JS thread: tearing down a
+    // GPU context can wait on Metal residency work for a long time.
+    void release(ModelType t, bool async = false);
 
     // Safely free all slots
     void releaseAll();
@@ -98,4 +105,9 @@ private:
     CacheSlot slots_[static_cast<int>(ModelType::MODEL_TYPE_COUNT)];
     std::recursive_mutex mutexes_[static_cast<int>(ModelType::MODEL_TYPE_COUNT)];
     mutable std::mutex global_mutex_;
+
+    // asynchronous frees started and not finished yet, per type
+    std::mutex pending_mutex_;
+    std::condition_variable pending_cv_;
+    int pending_frees_[static_cast<int>(ModelType::MODEL_TYPE_COUNT)] = {};
 };
