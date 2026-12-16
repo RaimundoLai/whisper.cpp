@@ -137,9 +137,9 @@ void ModelCache::freeSlotNoLock(ModelType t, bool async) {
     }
 }
 
-void ModelCache::release(ModelType t) {
+void ModelCache::release(ModelType t, bool async) {
     std::lock_guard<std::mutex> lock(global_mutex_);
-    freeSlotNoLock(t, false);
+    freeSlotNoLock(t, async);
 }
 
 void ModelCache::releaseAll() {
@@ -160,7 +160,8 @@ void ModelCache::checkAutoRelease() {
             if (elapsed >= slot.auto_release_ms) {
                 fprintf(stderr, "[ModelCache] Auto-releasing idle model %s after %lld ms\n",
                         modelTypeToString(static_cast<ModelType>(i)), (long long)elapsed);
-                freeSlotNoLock(static_cast<ModelType>(i));
+                // called from the JS thread: free on a detached thread
+                freeSlotNoLock(static_cast<ModelType>(i), true);
             }
         }
     }

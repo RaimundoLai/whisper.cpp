@@ -77,8 +77,10 @@ public:
     // Mark as no longer in use
     void markIdle(ModelType t);
 
-    // Safely free single slot (checking for nullptr and handling exceptions safely)
-    void release(ModelType t);
+    // Safely free single slot (checking for nullptr and handling exceptions safely).
+    // async frees on a detached thread, for callers on the JS thread: tearing down a
+    // GPU context can wait on Metal residency work for a long time.
+    void release(ModelType t, bool async = false);
 
     // Safely free all slots
     void releaseAll();
