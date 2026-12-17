@@ -1050,6 +1050,10 @@ struct ggml_metal_rsets {
 
     NSMutableArray * data;
 
+    // ggml_metal_device_rsets_rm calls in progress; teardown leaves the
+    // collection alone while any of them may still touch it
+    atomic_int n_rm;
+
     // number of seconds since the last graph computation
     // keep the residency sets wired for that amount of time to avoid being collected by the OS
     int keep_alive_s;
@@ -1165,14 +1169,19 @@ ggml_metal_rsets_t ggml_metal_rsets_init(ggml_metal_device_t dev) {
     return res;
 }
 
-void ggml_metal_rsets_free(ggml_metal_rsets_t rsets) {
+bool ggml_metal_rsets_free(ggml_metal_rsets_t rsets) {
     if (rsets == NULL) {
-        return;
+        return true;
     }
 
     // FFI consumers commonly let sessions live until process teardown. Report
     // late Metal resources without aborting after successful inference.
+    [rsets->lock lock];
     const NSUInteger n_alive = [rsets->data count];
+    [rsets->lock unlock];
+    // read after n_alive: an rsets_rm that already removed its set counted
+    // itself before doing so
+    const int n_rm = atomic_load(&rsets->n_rm);
     if (n_alive != 0) {
         GGML_LOG_WARN("%s: %lu Metal residency set(s) still alive at device teardown\n",
                       __func__, (unsigned long) n_alive);
@@ -1180,7 +1189,22 @@ void ggml_metal_rsets_free(ggml_metal_rsets_t rsets) {
 
     atomic_store_explicit(&rsets->d_stop, true, memory_order_relaxed);
 
-    dispatch_group_wait(rsets->d_group, DISPATCH_TIME_FOREVER);
+    // The heartbeat sees d_stop within one loop, unless it is inside
+    // requestResidency, which can stay in the kernel for minutes under memory
+    // pressure. This runs at process teardown, so do not wait that long: leave
+    // the collection (and the heartbeat still using it) to the OS.
+    const dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC);
+    if (dispatch_group_wait(rsets->d_group, deadline) != 0) {
+        GGML_LOG_WARN("%s: residency heartbeat still busy after 2 s; not waiting for it\n", __func__);
+        return false;
+    }
+
+    // a live set's buffer is freed later through ggml_metal_device_rsets_rm,
+    // which needs this collection: keep it (and its device) for the OS to reclaim
+    if (n_alive != 0 || n_rm != 0) {
+        return false;
+    }
+
     dispatch_release(rsets->d_group);
 
     [rsets->data release];
@@ -1188,6 +1212,8 @@ void ggml_metal_rsets_free(ggml_metal_rsets_t rsets) {
     [rsets->lock release];
 
     free(rsets);
+
+    return true;
 }
 
 static const struct {
@@ -1518,9 +1544,20 @@ void ggml_metal_device_free(ggml_metal_device_t dev) {
     @autoreleasepool {
         ggml_metal_fusion_info_free(dev->finfo);
 
-        ggml_metal_rsets_free(dev->rsets);
-
+        // independent of the residency sets: persist the compiled pipelines
+        // even when the device itself is left to the OS below
         crispasr_metal_pipeline_cache_flush(dev);
+
+        if (!ggml_metal_rsets_free(dev->rsets)) {
+            // A buffer of this device is still alive, or its free is still
+            // waiting on a residency request on another thread; that free
+            // reads this device. Leave the device to the OS (this is process
+            // teardown) instead of freeing it under that thread.
+            GGML_LOG_WARN("%s: device still in use at teardown; leaving it to the OS\n", __func__);
+            return;
+        }
+        dev->rsets = NULL;
+
         [dev->binary_archive release];
         [dev->binary_archive_url release];
         dev->binary_archive = nil;
@@ -1574,18 +1611,25 @@ void ggml_metal_device_rsets_rm(ggml_metal_device_t dev, ggml_metal_rset_t rset)
         return;
     }
 
-    GGML_ASSERT(dev->rsets);
+    ggml_metal_rsets_t rsets = dev->rsets;
+    GGML_ASSERT(rsets);
 
-    [dev->rsets->lock lock];
+    atomic_fetch_add(&rsets->n_rm, 1);
 
-    [dev->rsets->data removeObject:rset];
+    [rsets->lock lock];
 
-    [dev->rsets->lock unlock];
+    [rsets->data removeObject:rset];
+
+    [rsets->lock unlock];
 
     // the heartbeat may still be requesting residency for a copy of the list that holds
-    // this set; wait for that pass to end before the caller ends the set's residency
-    [dev->rsets->request_lock lock];
-    [dev->rsets->request_lock unlock];
+    // this set; wait for that pass to end before the caller ends the set's residency.
+    // Callers that must not wait this long (the JS thread) free on another thread;
+    // device teardown does not wait on this (ggml_metal_rsets_free).
+    [rsets->request_lock lock];
+    [rsets->request_lock unlock];
+
+    atomic_fetch_sub(&rsets->n_rm, 1);
 }
 
 void ggml_metal_device_rsets_keep_alive(ggml_metal_device_t dev) {
