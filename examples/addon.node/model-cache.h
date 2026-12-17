@@ -84,11 +84,14 @@ public:
 
     // Safely free single slot (checking for nullptr and handling exceptions safely).
     // async frees on a detached thread, for callers on the JS thread: tearing down a
-    // GPU context can wait on Metal residency work for a long time.
+    // GPU context can wait on Metal residency work for a long time. A synchronous
+    // free runs on the calling thread, never under global_mutex_.
     void release(ModelType t, bool async = false);
 
-    // Safely free all slots
-    void releaseAll();
+    // Free every slot that is not in use, each on a detached thread, and wait for
+    // them up to max_wait (the JS thread calls it, also when quitting). Returns
+    // false when a free was still running at the deadline.
+    bool releaseAll(std::chrono::milliseconds max_wait = std::chrono::milliseconds(3000));
 
     // Check auto-release timeout
     void checkAutoRelease();
@@ -100,7 +103,17 @@ private:
     ModelCache() = default;
     ~ModelCache();
 
-    void freeSlotNoLock(ModelType t, bool async = false);
+    // Under global_mutex_: empty the slot and return its context for the caller
+    // to free outside the lock, or mark an in-use slot for a deferred release
+    // and return nullptr.
+    void* takeSlotNoLock(ModelType t);
+    // Frees on this thread, holding the type mutex.
+    void freeContext(ModelType t, void* ctx);
+    // An asynchronous free: counted under global_mutex_ with countPendingFree,
+    // then run on a detached thread by freeDetached.
+    void countPendingFree(ModelType t);
+    void finishPendingFree(ModelType t);
+    void freeDetached(ModelType t, void* ctx);
 
     CacheSlot slots_[static_cast<int>(ModelType::MODEL_TYPE_COUNT)];
     std::recursive_mutex mutexes_[static_cast<int>(ModelType::MODEL_TYPE_COUNT)];

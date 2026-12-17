@@ -266,7 +266,10 @@ typedef void * ggml_metal_rset_t;
 typedef struct ggml_metal_rsets * ggml_metal_rsets_t;
 
 ggml_metal_rsets_t ggml_metal_rsets_init(ggml_metal_device_t dev);
-void ggml_metal_rsets_free(ggml_metal_rsets_t rsets);
+// false when the collection could not be torn down: a residency set is still
+// alive or being removed, or the heartbeat did not stop in time (then the
+// collection is leaked).
+bool ggml_metal_rsets_free(ggml_metal_rsets_t rsets);
 
 //
 // device

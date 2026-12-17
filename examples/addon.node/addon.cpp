@@ -1870,10 +1870,11 @@ Napi::Value freeModelCache(const Napi::CallbackInfo& info) {
             // JS thread: never block it on GPU teardown
             cache.release(type, true);
         } else {
-            cache.releaseAll();
+            return Napi::Boolean::New(env, cache.releaseAll());
         }
     } else {
-        cache.releaseAll();
+        // false: a free was still running when releaseAll stopped waiting
+        return Napi::Boolean::New(env, cache.releaseAll());
     }
     return env.Undefined();
 }
