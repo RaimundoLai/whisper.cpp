@@ -137,6 +137,14 @@ inline size_t trailing_trim(size_t silence_samples, size_t pad_samples) {
     return silence_samples > pad_samples ? silence_samples - pad_samples : 0;
 }
 
+// Whether the audio left when the stream finishes is worth a decode. Outside
+// speech only the piece shorter than one VAD chunk is left: under 250 ms (the
+// shortest speech the VAD accepts) a model just makes up a word for it.
+inline bool should_decode_rest(bool in_speech, size_t rest_samples, int sample_rate) {
+    if (in_speech) return rest_samples > 0;
+    return rest_samples >= static_cast<size_t>(sample_rate) / 4;
+}
+
 // ---------------------------------------------------------------------------
 // Early commit planning
 // ---------------------------------------------------------------------------

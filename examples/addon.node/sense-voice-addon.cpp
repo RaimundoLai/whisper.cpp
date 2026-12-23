@@ -1809,7 +1809,7 @@ void SenseVoiceStream::StreamWorker() {
             int64_t end_time_ms = (final_sample * 1000) / sample_rate;
             
             // Process any remaining speech
-            if (!speech_buffer.empty()) {
+            if (stream_seg::should_decode_rest(in_speech, speech_buffer.size(), sample_rate)) {
                 if (!in_speech) {
                     m_segment_index++;
                 }

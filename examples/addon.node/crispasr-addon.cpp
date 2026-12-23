@@ -2714,7 +2714,7 @@ private:
                 speech_buffer.insert(speech_buffer.end(), accumulated_samples.begin(), accumulated_samples.end());
                 int64_t final_sample = total_samples_received + accumulated_samples.size();
                 int64_t start = in_speech ? (speech_start_sample * 1000) / sample_rate : (total_samples_received * 1000) / sample_rate;
-                if (!speech_buffer.empty()) {
+                if (stream_seg::should_decode_rest(in_speech, speech_buffer.size(), sample_rate)) {
                     if (!in_speech) {
                         m_segment_index++;
                     }

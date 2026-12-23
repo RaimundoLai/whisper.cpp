@@ -54,6 +54,15 @@ static void test_trailing_trim() {
     assert(trailing_trim(1000, 4800) == 0);
 }
 
+static void test_should_decode_rest() {
+    std::printf("should_decode_rest\n");
+    assert(should_decode_rest(true, 200, 16000));
+    assert(!should_decode_rest(true, 0, 16000));
+    assert(!should_decode_rest(false, 0, 16000));
+    assert(!should_decode_rest(false, 3999, 16000));
+    assert(should_decode_rest(false, 4000, 16000));
+}
+
 static void test_tail_cache() {
     std::printf("TailCache\n");
     TailCache<int> cache;
@@ -223,6 +232,7 @@ static void test_commit_picks_latest_boundary() {
 int main() {
     test_silence_threshold();
     test_trailing_trim();
+    test_should_decode_rest();
     test_tail_cache();
     test_commit_english();
     test_commit_requires_stability();
