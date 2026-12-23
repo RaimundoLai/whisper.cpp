@@ -588,12 +588,12 @@ private:
                 if (params.output_tokens) {
                     const int n_tokens = whisper_full_n_tokens(ctx, segment_index);
                     if (n_tokens > 0) {
-                        auto token_data_first_overall = whisper_full_get_token_data(ctx, segment_index, 0);
                         int64_t segment_t0 = whisper_full_get_segment_t0(ctx, segment_index);
                         int64_t segment_t1 = whisper_full_get_segment_t1(ctx, segment_index);
                         
-                        // Calculate missing VAD/chunk offset
-                        int64_t missing_offset_10ms = segment_t0 - token_data_first_overall.t0;
+                        // The token times of whisper_full_get_token_t0/t1 already have the silences that
+                        // VAD removed; one offset per segment would only restore those before it.
+                        const int64_t missing_offset_10ms = segment_t0 - whisper_full_get_token_t0(ctx, segment_index, 0);
 
                         int j = 0;
                         while (j < n_tokens) {
@@ -607,8 +607,8 @@ private:
                                 td.id = token_data_first.id;
                                 td.p = token_data_first.p;
 
-                                int64_t t0 = std::max(segment_t0, std::min(segment_t1, token_data_first.t0 + missing_offset_10ms));
-                                int64_t t1 = std::max(segment_t0, std::min(segment_t1, token_data_first.t1 + missing_offset_10ms));
+                                int64_t t0 = std::max(segment_t0, std::min(segment_t1, whisper_full_get_token_t0(ctx, segment_index, j) + missing_offset_10ms));
+                                int64_t t1 = std::max(segment_t0, std::min(segment_t1, whisper_full_get_token_t1(ctx, segment_index, j) + missing_offset_10ms));
 
                                 td.start_timestamp = to_timestamp(t0, params.comma_in_time);
                                 td.end_timestamp = to_timestamp(t1, params.comma_in_time);
@@ -617,8 +617,8 @@ private:
                             } else {
                                 // Token is an incomplete UTF-8, start merging
                                 std::string merged_text = current_text;
-                                int64_t start_time = token_data_first.t0;
-                                int64_t end_time = token_data_first.t1;
+                                int64_t start_time = whisper_full_get_token_t0(ctx, segment_index, j);
+                                int64_t end_time = whisper_full_get_token_t1(ctx, segment_index, j);
                                 int k = j + 1;
                                 
                                 while (k < n_tokens) {
@@ -627,7 +627,7 @@ private:
                                     
                                     if (is_valid_utf8(merged_text)) {
                                         // Becomes a valid UTF-8 character after merging
-                                        end_time = token_data_next.t1;
+                                        end_time = whisper_full_get_token_t1(ctx, segment_index, k);
                                         break;
                                     }
                                     k++;
@@ -1123,9 +1123,8 @@ void WhisperStream::OnNewSegmentCallback(struct whisper_context * ctx, struct wh
         if (self->m_output_tokens) {
             const int n_tokens = whisper_full_n_tokens_from_state(state, i);
             if (n_tokens > 0) {
-                auto token_data_first_overall = whisper_full_get_token_data_from_state(state, i, 0);
                 int64_t segment_t0 = whisper_full_get_segment_t0_from_state(state, i);
-                int64_t missing_offset_10ms = segment_t0 - token_data_first_overall.t0;
+                int64_t missing_offset_10ms = segment_t0 - whisper_full_get_token_t0_from_state(state, i, 0);
 
                 int j = 0;
                 while (j < n_tokens) {
@@ -1138,8 +1137,8 @@ void WhisperStream::OnNewSegmentCallback(struct whisper_context * ctx, struct wh
                         td.id = token_data_first.id;
                         td.p = token_data_first.p;
 
-                        int64_t t0 = token_data_first.t0 + missing_offset_10ms;
-                        int64_t t1 = token_data_first.t1 + missing_offset_10ms;
+                        int64_t t0 = whisper_full_get_token_t0_from_state(state, i, j) + missing_offset_10ms;
+                        int64_t t1 = whisper_full_get_token_t1_from_state(state, i, j) + missing_offset_10ms;
                         td.start_ms = time_offset_ms + (t0 * 10);
                         td.end_ms = time_offset_ms + (t1 * 10);
 
@@ -1151,8 +1150,8 @@ void WhisperStream::OnNewSegmentCallback(struct whisper_context * ctx, struct wh
                         j++;
                     } else {
                         std::string merged_text = current_text;
-                        int64_t start_time = token_data_first.t0;
-                        int64_t end_time = token_data_first.t1;
+                        int64_t start_time = whisper_full_get_token_t0_from_state(state, i, j);
+                        int64_t end_time = whisper_full_get_token_t1_from_state(state, i, j);
                         int k = j + 1;
 
                         while (k < n_tokens) {
@@ -1160,7 +1159,7 @@ void WhisperStream::OnNewSegmentCallback(struct whisper_context * ctx, struct wh
                             merged_text += whisper_token_to_str(self->m_ctx, token_data_next.id);
 
                             if (is_valid_utf8(merged_text)) {
-                                end_time = token_data_next.t1;
+                                end_time = whisper_full_get_token_t1_from_state(state, i, k);
                                 break;
                             }
                             k++;
@@ -1556,9 +1555,8 @@ void WhisperStream::StreamWorkerVAD() {
                                             if (m_output_tokens) {
                                                 const int n_tokens = whisper_full_n_tokens(m_ctx, i);
                                                 if (n_tokens > 0) {
-                                                    auto token_data_first_overall = whisper_full_get_token_data(m_ctx, i, 0);
                                                     int64_t segment_t0 = whisper_full_get_segment_t0(m_ctx, i);
-                                                    int64_t missing_offset_10ms = segment_t0 - token_data_first_overall.t0;
+                                                    int64_t missing_offset_10ms = segment_t0 - whisper_full_get_token_t0(m_ctx, i, 0);
                                                     
                                                     int j = 0;
                                                     while (j < n_tokens) {
@@ -1571,8 +1569,8 @@ void WhisperStream::StreamWorkerVAD() {
                                                             td.id = token_data_first.id;
                                                             td.p = token_data_first.p;
                                                             
-                                                            int64_t t0 = token_data_first.t0 + missing_offset_10ms;
-                                                            int64_t t1 = token_data_first.t1 + missing_offset_10ms;
+                                                            int64_t t0 = whisper_full_get_token_t0(m_ctx, i, j) + missing_offset_10ms;
+                                                            int64_t t1 = whisper_full_get_token_t1(m_ctx, i, j) + missing_offset_10ms;
                                                             td.start_ms = time_offset_ms + (t0 * 10);
                                                             td.end_ms = time_offset_ms + (t1 * 10);
                                                             
@@ -1583,8 +1581,8 @@ void WhisperStream::StreamWorkerVAD() {
                                                             j++;
                                                         } else {
                                                             std::string merged_text = current_text;
-                                                            int64_t start_time = token_data_first.t0;
-                                                            int64_t end_time = token_data_first.t1;
+                                                            int64_t start_time = whisper_full_get_token_t0(m_ctx, i, j);
+                                                            int64_t end_time = whisper_full_get_token_t1(m_ctx, i, j);
                                                             int k = j + 1;
                                                             
                                                             while (k < n_tokens) {
@@ -1592,7 +1590,7 @@ void WhisperStream::StreamWorkerVAD() {
                                                                 merged_text += whisper_token_to_str(m_ctx, token_data_next.id);
                                                                 
                                                                 if (is_valid_utf8(merged_text)) {
-                                                                    end_time = token_data_next.t1;
+                                                                    end_time = whisper_full_get_token_t1(m_ctx, i, k);
                                                                     break;
                                                                 }
                                                                 k++;
